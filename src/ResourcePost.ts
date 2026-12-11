@@ -26,45 +26,67 @@ export default class ResourcePost {
         if (!fs.existsSync(dataFile)) { fs.writeFileSync(dataFile, JSON.stringify([])); }
         this.resourceList = fileBackedObject(dataFile);
 
+        this.info.addNoteEditCallback(this.onNoteEdit.bind(this));
+        this.bot.on("messageDelete", this.onMessageDelete.bind(this));
+        this.bot.on("messageDeleteBulk", messages => messages.forEach(m => this.onMessageDelete(m)));
         this.fetchAdminChannel(sharedSettings);
+    }
+    // Deleting the post is how you get rid of a resource, so we stop tracking it
+    private onMessageDelete(message: Discord.Message | Discord.PartialMessage) {
+        const index = this.resourceList.findIndex(r => r.messageId === message.id);
+        if (index === -1) return;
+
+        this.resourceList.splice(index, 1);
     }
     private async fetchAdminChannel(sharedSettings: SharedSettings) {
         if (!this.bot.readyAt)
-            return this.bot.once('clientReady', () => { this.fetchAdminChannel.bind(this, sharedSettings) })
+            return this.bot.once('clientReady', () => { this.fetchAdminChannel(sharedSettings) })
         this.adminchannel = await (await this.bot.guilds.fetch(sharedSettings.server.guildId)).channels?.cache.find(c => c.name === sharedSettings.server.guruChannel);
+    }
+    private async reportToAdmins(text: string) {
+        if (!this.adminchannel?.isSendable()) {
+            console.warn(`ResourcePost: Wanted to tell the admins "${text}", but there's no admin channel?`);
+            return false;
+        }
+        await this.adminchannel.send(text);
+        return true;
     }
     public async onResourceAdd(channel: Discord.Channel, body: string) {
         if (!channel.isSendable() || !channel.isTextBased() || channel.isDMBased()) {
-            return console.error("ResourcePost: Request to add a resource post to a channel but it's not sendable?");
+            console.error("ResourcePost: Request to add a resource post to a channel but it's not sendable?");
+            return false;
         }
-        try {
-            const [notesUsed, text] = this.parse(body); 
-            const message = await channel.send(text);
+        const [notesUsed, text] = this.parse(body);
+        if (text.length > 2000) return false;
 
-            this.resourceList.push({
-                guildId: message.guildId,
-                channelId: message.channelId,
-                messageId: message.id,
-                notesUsed,
-                body: body
-            });
-        }
-        catch (e) {
-            throw(e);
-        }
+        const message = await channel.send(text);
+
+        this.resourceList.push({
+            guildId: message.guildId,
+            channelId: message.channelId,
+            messageId: message.id,
+            notesUsed,
+            body
+        });
 
         return true;
     }
-    public async onResourcePostEdit(newBody: string, message: Discord.Message<true>, triggedByMessage?: Discord.Message<true>) {
+    public async onResourcePostEdit(newBody: string, message: Discord.Message<true>) {
         if (!message.editable) {
             throw new Error("Message is not editable");
         }
-        const resourceEntry = this.resourceList.find(entry => entry.messageId == message.id);
+        const resourceEntry = this.resourceList.find(entry => entry.messageId === message.id);
+        if (!resourceEntry) {
+            throw new Error(`Message ${message.id} is not a known resource post`);
+        }
+
         const [notesUsed, text] = this.parse(newBody);
-        resourceEntry!.notesUsed = notesUsed;
-        resourceEntry!.body = newBody;
-        if (newBody.length > 2000) return false;
+        if (text.length > 2000) return false;
+
         await message.edit(text);
+
+        resourceEntry.notesUsed = notesUsed;
+        resourceEntry.body = newBody;
         return true;
     }
     public parse(resourceBody: string): [string[], string] {
@@ -76,51 +98,69 @@ export default class ResourcePost {
         let parsedBody = resourceBody;
 
         for (const match of matches) {
-            const [fullMatch, noteName] = match;
+            const [fullMatch] = match;
+            const noteName = match[1].trim();
             const infoText = this.info.fetchInfo(noteName, true);
-            parsedBody = parsedBody.replace(fullMatch,(infoText && infoText.message + "\n") ?? `[Error: Couldn't fetch ${fullMatch}]\n`);
+            // Function replacer, otherwise $-patterns in a note would be eaten
+            parsedBody = parsedBody.replace(fullMatch, () => (infoText && infoText.message + "\n") ?? `[Error: Couldn't fetch ${fullMatch}]\n`);
         }
         return [matches.map(match => match[1].trim()), parsedBody];
     }
-    public async onNoteEdit(name: string) {
+    public async onNoteEdit(name: string, newName?: string) {
         const resourcesToUpdate = this.resourceList.filter(post => post.notesUsed.findIndex(k => k === name) !== -1);
+        const goneResources: Discord.Snowflake[] = [];
 
         for (const resource of resourcesToUpdate) {
-            const guild = this.bot.guilds.cache.get(resource.guildId);
-            const channel = guild?.channels.cache.get(resource.channelId);
-            if (!channel?.isSendable() || !channel.isTextBased()) { continue; } // Idek
-            const message = await channel?.messages.fetch(resource.messageId);
-            this.onResourcePostEdit(resource.body, message);
+            // If the note was renamed, point the body at the new name before we re-render it
+            if (newName) {
+                const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                resource.body = resource.body.replace(new RegExp(`\\{\\{\\s*${escapedName}\\s*\\}\\}`, "g"), `{{${newName}}}`);
+            }
+
+            try {
+                const guild = await this.bot.guilds.fetch(resource.guildId);
+                const channel = await guild.channels.fetch(resource.channelId);
+                if (!channel?.isSendable() || !channel.isTextBased()) { continue; } // Idek
+                const message = await channel.messages.fetch(resource.messageId);
+                await this.onResourcePostEdit(resource.body, message);
+            }
+            catch (e) {
+                // The channel or the post itself is gone, so forget about it
+                if (e instanceof Discord.DiscordAPIError && (e.code === 10003 || e.code === 10008)) {
+                    goneResources.push(resource.messageId);
+                    continue;
+                }
+
+                console.error(`ResourcePost: Couldn't update resource post ${resource.messageId} after '${name}' changed: ${e}`);
+                this.reportToAdmins(`Couldn't update resource post ${resource.messageId} after note '${name}' changed: ${e}`);
+            }
+        }
+
+        for (const messageId of goneResources) {
+            const index = this.resourceList.findIndex(r => r.messageId === messageId);
+            if (index !== -1) {
+                this.resourceList.splice(index, 1);
+            }
         }
     }
 
-    public async onResourcePostCommand(message: Discord.Message<true>, isAdmin: boolean, command: string, args: string[]) {
+    public async onResourcePostCommand(message: Discord.Message<true>, isAdmin: boolean, command: string, args: string[], separators: string[]) {
         if (!isAdmin) return false;
-        let body;
-        switch (args[0]) {
-            case "add":
-                body = message.content.substring(message.content.indexOf("add")+4);
-                this.onResourceAdd(message.channel, body);
-                if (!this.adminchannel?.isSendable()) return false;
-                this.adminchannel.send(`<@${message.author.id}, posted new resource`);
-                message.deletable ? message.delete() : void(0);
-                break;
-            case "edit":
-                const resourceId = args[1];
-                const resource = this.resourceList.find(r => r.messageId == resourceId);
 
-                if (!resource) {
-                    if (!this.adminchannel?.isSendable()) return false;
-                    return this.adminchannel.send(`<@${message.author.id}, could not find resource with id ${resourceId}`);
-                }
-                body = message.content.substring(message.content.indexOf(resourceId)+resourceId.length+1);
-                const resourceChannel = await (await this.bot.guilds.fetch(resource.guildId))?.channels.fetch(resource.channelId);
-                if (resourceChannel && resourceChannel.isTextBased() && !resourceChannel.isDMBased()) {
-                    const resourceMessage = await resourceChannel.messages.fetch(resource.messageId);
-                    this.onResourcePostEdit(body, resourceMessage, message);
-                    return;
-                }
-                break;
+        // cmd    1
+        // (!resource add body...)
+        if (args[0] !== "add" || args.length < 2) {
+            return this.reportToAdmins(`<@${message.author.id}>, usage: \`!resource add <body>\``);
         }
+
+        const body = joinArguments(args, separators, 1);
+        if (!await this.onResourceAdd(message.channel, body)) {
+            return this.reportToAdmins(`<@${message.author.id}>, could not post that resource, is it over 2000 characters?`);
+        }
+
+        this.reportToAdmins(`<@${message.author.id}>, posted new resource`);
+        if (message.deletable) message.delete();
+
+        return true;
     }
 }

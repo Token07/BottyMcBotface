@@ -59,6 +59,7 @@ export default class Info {
 
     private reactionListeners: ReactionListener[] = [];
     private categorisedMessages: { [msgId: string]: CategorisedMessage } = {};
+    private noteEditCallbacks: ((name: string, newName?: string) => void)[] = [];
 
     constructor(botty: Botty, interactionManager: InteractionManager, sharedSettings: SharedSettings, userFile: string, versionChecker: VersionChecker) {
         console.log("Requested Info extension..");
@@ -115,6 +116,22 @@ export default class Info {
             .setDescription("Make the response only visible to you")
         );
         interactionManager.addSlashCommand(command.toJSON(), true, false, this.onInteraction.bind(this));
+    }
+
+    // Lets other extensions (ResourcePost) know that a note changed, so they can update their own copies of it
+    public addNoteEditCallback(callback: (name: string, newName?: string) => void) {
+        this.noteEditCallbacks.push(callback);
+    }
+
+    private onNoteEdited(name: string, newName?: string) {
+        for (const callback of this.noteEditCallbacks) {
+            try {
+                callback(name, newName);
+            }
+            catch (e) {
+                console.error(`Received an error while telling someone that note '${name}' changed: ${e}`);
+            }
+        }
     }
 
     public onReaction(messageReaction: Discord.MessageReaction, user: Discord.User) {
@@ -269,6 +286,7 @@ export default class Info {
             const body = joinArguments(args, separators, 2);
             info.message = body;
 
+            this.onNoteEdited(noteName);
             message.channel.send(`Note '${noteName}' has been changed to:\n${body}`);
             return;
         }
@@ -290,6 +308,7 @@ export default class Info {
             info.message = body
             info.categoryId = category
 
+            this.onNoteEdited(noteName);
             return true;
         }
         throw new InfoError("Could not find a note with the name " + noteName);
@@ -323,6 +342,8 @@ export default class Info {
 
             if (!other) {
                 info.command = newNoteName;
+
+                this.onNoteEdited(noteName, newNoteName);
                 message.channel.send(`Note '${noteName}' has been renamed to '${newNoteName}'`);
                 return;
             }
@@ -352,6 +373,8 @@ export default class Info {
         if (index === -1) return;
 
         this.infos.splice(index, 1);
+
+        this.onNoteEdited(noteName);
         message.channel.send(`Successfully removed ${noteName}`);
     }
 
@@ -447,6 +470,9 @@ export default class Info {
 
         this.infos.push(newInfo);
         this.infos.sort((a, b) => a.command.localeCompare(b.command));
+
+        // A resource post could be waiting on this note
+        this.onNoteEdited(command);
         return `Successfully added ${command} with category ${category}`;
     }
 
