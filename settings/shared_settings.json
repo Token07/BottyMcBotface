@@ -23,7 +23,7 @@
         },
         "webServer": {
             "relativeFolderLocation": "www/",
-            "relativeLiveLocation": "https://irule.at/riot/api/"
+            "relativeLiveLocation": "https://botty.amcool.net/riot/api/"
         },
         "github": {
             "username": "Querijn",
