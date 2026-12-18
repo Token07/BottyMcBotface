@@ -56,7 +56,7 @@ export default class InteractionManager {
             this.initialized = true;
             // Add admin commands related to interaction manager
             for (const adminCommand of adminCommands) {
-                this.addSlashCommand(adminCommand, true, true, this.onInteraction.bind(this))
+                this.addSlashCommand(adminCommand, true, true, this.onRefresh.bind(this))
             }
         }
         catch (e) {
@@ -84,13 +84,14 @@ export default class InteractionManager {
 
     public onRefresh(interaction: Discord.CommandInteraction, admin = false) {
         if (interaction.commandName !== "refresh_commands") { return; }
-        if (!admin) interaction.reply({content: "You don't have permission to use this command", flags: Discord.MessageFlags.Ephemeral});
+        if (!admin) { interaction.reply({content: "You don't have permission to use this command", flags: Discord.MessageFlags.Ephemeral}); return; }
 
         this.rest.put(Discord.Routes.applicationCommands(this.clientId), {body: []}).then(() => {
             this.handlers.clear();
+            this.globalCommands = []; // We just deleted them all, so don't let the stale cache fool us into thinking they're still registered
             const localCommands = this.commands
             this.commands = [];
-            localCommands.forEach(this.addSlashCommand.bind(this));
+            localCommands.forEach(c => this.addSlashCommand(c.body, !!c.global, c.adminOnly, c.handler));
             interaction.reply({content: "Done", flags: Discord.MessageFlags.Ephemeral});
         }).catch(e => interaction.reply({content: "Failed to refresh commands: " + e, flags: Discord.MessageFlags.Ephemeral}));
     }
